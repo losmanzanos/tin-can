@@ -460,7 +460,12 @@ function drawMusic(now, u, bob, wig) {
   ctx.beginPath(); ctx.moveTo(262, by + bh - 2); ctx.lineTo(246, by + bh + 22); ctx.lineTo(280, by + bh - 2); ctx.fill(); ctx.stroke();
   rect(264, by + bh - 6, 14, 6, "w");
   wrapIn(big, bx + bw / 2, by + (small ? 40 : 50), bw - 28, small ? 56 : 76, 24);
-  if (small) text(small, bx + bw / 2, by + 86, fit(small, 16, bw - 28), "#5b6170", "center");
+  if (small) {   // the album or artist: drop playlist tags like "| indie compilation", shrink, and cut with … if it still won't fit
+    let sm = small.split(/\s+[|•·]\s+/)[0].trim(), ss = fit(sm, 16, bw - 28);
+    ctx.font = `700 ${ss}px Andika`;
+    while (sm.length > 2 && ctx.measureText(sm).width > bw - 28) { sm = sm.slice(0, -2).trimEnd() + "…"; }
+    text(sm, bx + bw / 2, by + 86, ss, "#5b6170", "center");
+  }
   pill(236, 206, 228, 48, "🎵  Dance time!", 21);
   zone(0, 0, W, H, openMenu);
   zone(fx, fy, 128, 128, () => { say(["I love this one!"], 1.8); hearts.push({ x: 120, y: 120, u: 4, col: "#e2413b", life: 12 }); });
