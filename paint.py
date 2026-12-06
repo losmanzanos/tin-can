@@ -398,6 +398,18 @@ class Screen:
 
 # ------------------------------------------------------------- keyboard
 
+def usb_note(msg):
+    """Logged, and kept in a small file that survives a reboot, so a dropout can be traced later."""
+    log(msg)
+    try:
+        f = f"{DATA}/usb-log.txt"
+        lines = open(f).read().splitlines()[-49:] if os.path.exists(f) else []
+        with open(f, "w") as out:
+            out.write("\n".join(lines + [time.strftime("%Y-%m-%d %H:%M:%S ") + msg]) + "\n")
+    except OSError:
+        pass
+
+
 class Keys:
     """Every USB keyboard plugged in. Re-scanned so it can be plugged in later."""
 
@@ -406,10 +418,67 @@ class Keys:
         self.scanned = 0.0
         self.recent = (read_json(f"{DATA}/keys-seen.json") or {}).get("recent", [])
 
+    # The Pi Zero's USB port sometimes drops the keypad and never brings it back, which used to
+    # mean pulling the power. When a keypad that was working disappears from the USB bus for 20
+    # seconds, reset the USB port in software, the same as unplugging and replugging it.
+    USB = "/sys/bus/platform/drivers/dwc_otg"
+    GONE_FOR = 20
+
+    def usb_present(self):
+        return any(os.path.exists(f"{d}/idVendor") for d in glob.glob("/sys/bus/usb/devices/1-*") if ":" not in d)
+
+    def usb_watch(self):
+        now = time.time()
+        if self.usb_present():
+            if not getattr(self, "had_usb", False):
+                self.had_usb = True
+            self.gone_since, self.resets = None, []
+            return
+        if not getattr(self, "had_usb", False):
+            return                                   # never had a keypad this boot: nothing to bring back
+        if getattr(self, "gone_since", None) is None:
+            self.gone_since = now
+            usb_note("keypad gone from USB")
+            return
+        self.resets = [t for t in getattr(self, "resets", []) if now - t < 3600]
+        if now - self.gone_since < self.GONE_FOR or len(self.resets) >= 4 or (self.resets and now - self.resets[-1] < 60):
+            return
+        self.resets.append(now)
+        ctrl = next((os.path.basename(c) for c in glob.glob(f"{self.USB}/*.usb")), "20980000.usb")
+        usb_note(f"keypad gone {int(now - self.gone_since)}s: resetting the USB port (try {len(self.resets)})")
+        for fd in self.devs.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.devs = {}
+        try:
+            with open(f"{self.USB}/unbind", "w") as f:
+                f.write(ctrl)
+        except OSError as e:
+            usb_note(f"unbind failed: {e}")
+        time.sleep(2)
+        try:
+            with open(f"{self.USB}/bind", "w") as f:
+                f.write(ctrl)
+        except OSError as e:
+            usb_note(f"bind failed: {e}")
+        self.scanned = 0.0
+
     def scan(self):
         if time.time() - self.scanned < 10:
             return
         self.scanned = time.time()
+        try:
+            self.usb_watch()
+        except Exception as e:
+            log("usb watch:", e)
+        # forget devices whose node is gone, so a replugged keypad on the same path is picked up
+        for path in [p for p in self.devs if not os.path.exists(p)]:
+            try:
+                os.close(self.devs.pop(path))
+            except OSError:
+                pass
         for path in glob.glob("/dev/input/event*"):
             if path in self.devs:
                 continue

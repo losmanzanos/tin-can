@@ -55,6 +55,15 @@ fi
 install -d "$OPT"
 install -m 755 "$APP/paint.py" "$OPT/paint.py"
 
+# Keep the system log across reboots (capped at 20 MB), so when the keypad or Wi-Fi drops
+# and the Pi gets power-cycled, what happened before the restart is still there to read.
+if [ ! -d /var/log/journal ]; then
+  install -d -m 2755 -g systemd-journal /var/log/journal
+  install -d /etc/systemd/journald.conf.d
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=20M\n' > /etc/systemd/journald.conf.d/zelda.conf
+  systemctl restart systemd-journald || true
+fi
+
 cat > /etc/systemd/system/zelda-phone.service <<UNIT
 [Unit]
 Description=Zelda's phone book screen
