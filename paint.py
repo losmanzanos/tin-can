@@ -29,11 +29,14 @@ import struct
 import tempfile
 import time
 
+import bedtime
+
 ON_AT, OFF_AT = "08:00", "20:00"   # used when contacts.json has no times
 PAGE_SECONDS = 20                  # phone book pages flip on their own this often
 HOLD_SECONDS = 60                  # ...but not for this long after a button press
 IDLE_SECONDS = 120                 # then go back to the home screen
 TAKEOVER_SECONDS = 60              # a new postcard shows full screen this long
+GOODNIGHT_HOLD = 5                 # hold the middle button this long: screen off until morning (or back on)
 REFRESH_SECONDS = 30               # repaint anyway, in case the console drew over it
 MORNING_ENDS, MIDDAY_ENDS = "11:00", "16:00"
 
@@ -415,6 +418,7 @@ class Keys:
 
     def __init__(self):
         self.devs = {}
+        self.down = {}        # key code -> when it went down (None once its hold has been used)
         self.scanned = 0.0
         self.recent = (read_json(f"{DATA}/keys-seen.json") or {}).get("recent", [])
 
@@ -451,7 +455,7 @@ class Keys:
                 os.close(fd)
             except OSError:
                 pass
-        self.devs = {}
+        self.devs, self.down = {}, {}
         try:
             with open(f"{self.USB}/unbind", "w") as f:
                 f.write(ctrl)
@@ -475,6 +479,7 @@ class Keys:
             log("usb watch:", e)
         # forget devices whose node is gone, so a replugged keypad on the same path is picked up
         for path in [p for p in self.devs if not os.path.exists(p)]:
+            self.down = {}
             try:
                 os.close(self.devs.pop(path))
             except OSError:
@@ -508,6 +513,8 @@ class Keys:
         if not self.devs:
             time.sleep(timeout)
             return []
+        if self.down:
+            timeout = min(timeout, 0.25)     # something is held: look at the clock more often
         ready, _, _ = select.select(list(self.devs.values()), [], [], timeout)
         codes = []
         for fd in ready:
@@ -518,6 +525,7 @@ class Keys:
             except OSError:           # unplugged
                 path = next(p for p, f in self.devs.items() if f == fd)
                 del self.devs[path]
+                self.down = {}
                 os.close(fd)
                 continue
             for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
@@ -526,7 +534,20 @@ class Keys:
                     log("key", code)
                     self.remember(code)
                     codes.append(code)
+                    self.down[code] = time.monotonic()
+                elif typ == EV_KEY and value == 0 and code in self.down:
+                    t = self.down.pop(code)
+                    if t is not None and time.monotonic() - t > 1:
+                        log("key", code, "let go after %.1f s" % (time.monotonic() - t))
         return codes
+
+    def held(self, seconds):
+        """Codes held down this long, once per hold."""
+        now = time.monotonic()
+        done = [c for c, t in self.down.items() if t is not None and now - t >= seconds]
+        for c in done:
+            self.down[c] = None
+        return done
 
 
 class Remote:
@@ -559,6 +580,16 @@ def main():
             log("error:", e)
         for code in keys.wait(2):
             screen.press(settings.action(code))
+        # The middle button held for five seconds says goodnight: the screen goes dark and Tinny goes
+        # to bed until morning. The same hold brings them back. A quick press never does.
+        for code in keys.held(GOODNIGHT_HOLD):
+            if settings.action(code) == "switch":
+                off = not bedtime.is_off_early(DATA)
+                try:
+                    bedtime.set_off(DATA, off)
+                    log("held:", "goodnight, screen off until morning" if off else "screen back on")
+                except OSError as e:
+                    log("goodnight:", e)
 
 
 if __name__ == "__main__":

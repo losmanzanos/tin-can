@@ -54,6 +54,7 @@ fi
 # folder, which it shows until the admin page uploads its first picture.
 install -d "$OPT"
 install -m 755 "$APP/paint.py" "$OPT/paint.py"
+install -m 644 "$APP/bedtime.py" "$OPT/bedtime.py"
 
 # Keep the system log across reboots (capped at 20 MB), so when the keypad or Wi-Fi drops
 # and the Pi gets power-cycled, what happened before the restart is still there to read.
@@ -96,6 +97,24 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 
+# "Alexa, turn off Zelda's screen": answers Echoes on the home network as a smart light.
+cat > /etc/systemd/system/zelda-alexa.service <<UNIT
+[Unit]
+Description=Lets Alexa turn Zelda's screen off and on
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$U
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/bin/python3 $APP/alexa.py --data $DATA
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 # No login prompt on the screen, no cursor, no boot text, no auto-blanking.
 systemctl disable getty@tty1.service 2>/dev/null || true
 systemctl mask getty@tty1.service
@@ -108,8 +127,8 @@ if [ -f "$CMD" ]; then
 fi
 
 systemctl daemon-reload
-systemctl enable zelda-phone.service zelda-phone-web.service
-systemctl restart zelda-phone-web.service zelda-phone.service
+systemctl enable zelda-phone.service zelda-phone-web.service zelda-alexa.service
+systemctl restart zelda-phone-web.service zelda-phone.service zelda-alexa.service
 
 # Optional: Tailscale, to reach the admin page and Zelda's view from anywhere
 # without opening anything on the router. Asks once; ZELDA_TAILSCALE=1 says yes.

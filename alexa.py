@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Lets Alexa turn Zelda's big screen off and on: "Alexa, turn off Zelda's screen."
+
+An Echo looks for Philips Hue bridges on the home network. This answers as one, with a single
+light named Zelda's screen. Nothing leaves the house except what Alexa already sends. Newer
+Echoes only talk to port 80, so the service gets permission for that one port and runs as the
+normal user (zelda-alexa.service). Standard library only."""
+import argparse
+import json
+import os
+import re
+import socket
+import struct
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import bedtime
+
+NAME = "Zelda's screen"
+USER = "zeldascreen"
+MAC = "001788a7c31e"                      # made up, but fixed, so Alexa keeps the same device
+BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
+UDN = "2f402f80-da50-11e1-9b23-" + MAC
+ASKED = {"on": None, "at": 0}
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def lit():
+    # Alexa checks right after a command; repeat what it asked for so it doesn't complain
+    if time.time() - ASKED["at"] < 8:
+        return ASKED["on"]
+    return bedtime.is_lit(A.data)
+
+
+def light():
+    on = lit()
+    return {"state": {"on": on, "bri": 254 if on else 0, "alert": "none", "mode": "homeautomation", "reachable": True},
+            "type": "Dimmable light", "name": NAME, "modelid": "LWB010", "manufacturername": "Philips",
+            "productname": "Hue white lamp", "uniqueid": "00:17:88:01:00:a7:c3:1e-0b", "swversion": "1.15.0_r18729"}
+
+
+def config():
+    return {"name": "Zelda's Pi", "bridgeid": BRIDGE, "modelid": "BSB002", "mac": ":".join(re.findall("..", MAC)),
+            "swversion": "1935144020", "apiversion": "1.35.0", "ipaddress": A.ip, "linkbutton": True,
+            "whitelist": {USER: {"name": "echo"}}}
+
+
+def description():
+    return f"""<?xml version="1.0" encoding="UTF-8" ?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion>
+<URLBase>http://{A.ip}:{A.port}/</URLBase><device><deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>
+<friendlyName>Philips hue ({A.ip})</friendlyName><manufacturer>Royal Philips Electronics</manufacturer>
+<manufacturerURL>http://www.philips.com</manufacturerURL><modelDescription>Philips hue Personal Wireless Lighting</modelDescription>
+<modelName>Philips hue bridge 2015</modelName><modelNumber>BSB002</modelNumber><modelURL>http://www.meethue.com</modelURL>
+<serialNumber>{MAC}</serialNumber><UDN>uuid:{UDN}</UDN></device></root>"""
+
+
+class Hue(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 20
+
+    def reply(self, obj, code=200):
+        xml = isinstance(obj, str)
+        body = obj.encode() if xml else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/xml" if xml else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        try:
+            return json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)) or b"{}")
+        except ValueError:
+            return {}
+
+    def do_GET(self):
+        p = self.path.split("?")[0].rstrip("/")
+        parts = p.strip("/").split("/")
+        if p == "/description.xml":
+            return self.reply(description())
+        if parts[0] != "api":
+            return self.reply({}, 404)
+        rest = parts[2:]
+        if parts[1:] == ["config"] or rest == ["config"]:
+            return self.reply(config())
+        if not rest:
+            return self.reply({"lights": {"1": light()}, "groups": {}, "config": config()})
+        if rest == ["lights"]:
+            return self.reply({"1": light()})
+        if rest == ["lights", "1"]:
+            return self.reply(light())
+        return self.reply({})
+
+    def do_POST(self):
+        self.body()
+        if self.path.rstrip("/") == "/api":
+            log("an Echo is pairing:", self.client_address[0])
+            return self.reply([{"success": {"username": USER}}])
+        self.reply({}, 404)
+
+    def do_PUT(self):
+        b = self.body()
+        if not re.match(r"^/api/[^/]+/lights/1/state/?$", self.path):
+            return self.reply({}, 404)
+        on = b.get("on") if isinstance(b.get("on"), bool) else None
+        if on is None and isinstance(b.get("bri"), (int, float)):
+            on = b["bri"] > 0
+        if on is not None:
+            bedtime.set_off(A.data, not on)
+            ASKED.update(on=on, at=time.time())
+            log("Alexa turned her screen", "on" if on else "off", "from", self.client_address[0])
+        self.reply([{"success": {f"/lights/1/state/{k}": v}} for k, v in b.items()])
+
+    def log_message(self, *a):
+        pass
+
+
+def discovery():
+    """Answer when an Echo asks the network who's out there."""
+    while True:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("", 1900))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                         struct.pack("4s4s", socket.inet_aton("239.255.255.250"), socket.inet_aton(A.ip)))
+            s.settimeout(300)          # rejoin now and then, in case the Wi-Fi dropped
+            until = time.time() + 300
+            while time.time() < until:
+                data, who = s.recvfrom(2048)
+                q = data.decode("latin-1").lower()
+                if not q.startswith("m-search") or "ssdp:discover" not in q:
+                    continue
+                if not any(x in q for x in ("ssdp:all", "upnp:rootdevice", "device:basic:1")):
+                    continue
+                for st, usn in (("upnp:rootdevice", f"uuid:{UDN}::upnp:rootdevice"),
+                                ("urn:schemas-upnp-org:device:basic:1", f"uuid:{UDN}")):
+                    s.sendto((f"HTTP/1.1 200 OK\r\nHOST: 239.255.255.250:1900\r\nEXT:\r\nCACHE-CONTROL: max-age=100\r\n"
+                              f"LOCATION: http://{A.ip}:{A.port}/description.xml\r\n"
+                              f"SERVER: FreeRTOS/6.0.5, UPnP/1.0, IpBridge/1.17.0\r\nhue-bridgeid: {BRIDGE}\r\n"
+                              f"ST: {st}\r\nUSN: {usn}\r\n\r\n").encode(), who)
+        except socket.timeout:
+            pass
+        except OSError as e:
+            log("discovery:", e)
+            time.sleep(10)
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def my_ip():
+    while True:                        # at boot the Wi-Fi may not be up yet
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.168.68.1", 9))
+                return s.getsockname()[0]
+        except OSError:
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=os.path.expanduser("~/zelda-phone-data"))
+    ap.add_argument("--port", type=int, default=80)
+    ap.add_argument("--ip")
+    A = ap.parse_args()
+    A.ip = A.ip or my_ip()
+    threading.Thread(target=discovery, daemon=True).start()
+    log(f"answering Alexa as \"{NAME}\" on {A.ip}:{A.port}")
+    ThreadingHTTPServer(("", A.port), Hue).serve_forever()
