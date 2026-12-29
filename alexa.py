@@ -2,10 +2,12 @@
 """Lets Alexa turn Zelda's big screen and her Hatch night light off and on.
 
 An Echo looks for Philips Hue bridges on the home network. This answers as one, with a light
-named Zelda's screen, and one named Zelda's Hatch when <data>/hatch.json says where the Hatch is. Nothing leaves the house except what Alexa already sends. Newer
+named Zelda's screen, and when <data>/hatch.json says where the Hatch is, one named Zelda's
+Hatch (on, off, brightness, color) and one named Hatch sound, whose brightness is really the volume. Nothing leaves the house except what Alexa already sends. Newer
 Echoes only talk to port 80, so the service gets permission for that one port and runs as the
 normal user (zelda-alexa.service). Standard library only."""
 import argparse
+import colorsys
 import json
 import os
 import re
@@ -18,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bedtime
 import hatch
 
-NAMES = {"1": "Zelda's screen", "2": "Zelda's Hatch"}
+NAMES = {"1": "Zelda's screen", "2": "Zelda's Hatch", "3": "Hatch sound"}
 USER = "zeldascreen"
 MAC = "001788a7c31e"                      # made up, but fixed, so Alexa keeps the same device
 BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
@@ -39,16 +41,23 @@ def lit():
 
 
 def light(n):
+    state = {"alert": "none", "mode": "homeautomation", "reachable": True}
+    kind, model, product = "Dimmable light", "LWB010", "Hue white lamp"
     if n == "1":
         on = lit()
-        bri = 254 if on else 0
+        level = 254 if on else 0
     else:
         h = HATCH.now()
-        on, bri = h["on"], max(1, min(254, h["bright"]))
-    return {"state": {"on": on, "bri": bri, "alert": "none", "mode": "homeautomation", "reachable": True},
-            "type": "Dimmable light", "name": NAMES[n], "modelid": "LWB010", "manufacturername": "Philips",
-            "productname": "Hue white lamp", "uniqueid": "00:17:88:01:00:a7:c3:1%s-0b" % "?ef"[int(n)],
-            "swversion": "1.15.0_r18729"}
+        on, level = h["on"], max(1, min(254, h["bright"]))
+        if n == "2":
+            kind, model, product = "Extended color light", "LCT015", "Hue color lamp"
+            hue, sat, _ = colorsys.rgb_to_hsv(*(v / 255 for v in h["rgb"]))
+            state.update(hue=int(hue * 65535), sat=int(sat * 254), xy=[0.3127, 0.329], ct=366, effect="none", colormode="hs")
+        else:
+            on, level = on and h["track"] > 0, max(1, min(254, h["volume"]))
+    return {"state": {"on": on, "bri": level, **state}, "type": kind, "name": NAMES[n], "modelid": model,
+            "manufacturername": "Philips", "productname": product,
+            "uniqueid": "00:17:88:01:00:a7:c3:%s-0b" % ("", "1e", "1f", "20")[int(n)], "swversion": "1.15.0_r18729"}
 
 
 def lights():
@@ -117,22 +126,23 @@ class Hue(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         b = self.body()
-        m = re.match(r"^/api/[^/]+/lights/([12])/state/?$", self.path)
-        if not m or (m[1] == "2" and not HATCH.mac):
+        m = re.match(r"^/api/[^/]+/lights/([123])/state/?$", self.path)
+        if not m or (m[1] != "1" and not HATCH.mac):
             return self.reply({}, 404)
         n = m[1]
         on = b.get("on") if isinstance(b.get("on"), bool) else None
-        if n == "2":
+        if n != "1":
             bri = b.get("bri")
             bri = max(0, min(254, int(bri))) if isinstance(bri, (int, float)) and not isinstance(bri, bool) else None
+            rgb = hatch.color(b) if n == "2" else None
             if bri == 0:
                 on, bri = False, None
-            elif bri and on is None:
+            elif (bri or rgb) and on is None:
                 on = True                    # "set Zelda's Hatch to 30 percent" while it's off
             if on is not None:
-                log("Alexa asked for the Hatch", "on" if on else "off", bri or "", "from", self.client_address[0])
-                HATCH.set(on, bri)
-            return self.reply([{"success": {f"/lights/2/state/{k}": v}} for k, v in b.items()])
+                log("Alexa asked for", NAMES[n], "on" if on else "off", bri or "", rgb or "", "from", self.client_address[0])
+                HATCH.set_light(on, bri, rgb) if n == "2" else HATCH.set_sound(on, bri)
+            return self.reply([{"success": {f"/lights/{n}/state/{k}": v}} for k, v in b.items()])
         if on is None and isinstance(b.get("bri"), (int, float)):
             on = b["bri"] > 0
         if on is not None:

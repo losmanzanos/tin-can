@@ -24,3 +24,4 @@ postcards/
 *.raw.gz
 hatch.json
 bluetooth-reset
+hatch-sound.json

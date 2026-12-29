@@ -4,7 +4,9 @@ The Hatch talks to one device at a time and hides from the rest while it does, s
 here connects, does its thing in a fraction of a second and lets go. That leaves it free for the
 Hatch app and the watch app. Its address lives in <data>/hatch.json ({"mac": "..."}), not here.
 Uses gatttool, which comes with the Pi's Bluetooth package."""
+import colorsys
 import json
+import os
 import subprocess
 import threading
 import time
@@ -25,20 +27,59 @@ def parse(raw):
     return {"on": not raw[14] & 0xC0, "rgb": tuple(raw[6:9]), "bright": raw[9], "track": raw[11], "volume": raw[12]}
 
 
+def color(b):
+    """The red, green, blue Alexa is asking for in a Hue-style request, or None."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    rgb = None
+    if num(b.get("hue")) or num(b.get("sat")):
+        h, s = b.get("hue", 0), b.get("sat", 254)
+        rgb = colorsys.hsv_to_rgb((h % 65536) / 65536, max(0, min(254, s)) / 254, 1)
+    elif isinstance(b.get("xy"), list) and len(b["xy"]) == 2 and all(map(num, b["xy"])) and b["xy"][1] > 0:
+        x, y = b["xy"]
+        X, Z = x / y, (1 - x - y) / y
+        rgb = [max(0, v) for v in (X * 1.656492 - 0.354851 - Z * 0.255038, -X * 0.707196 + 1.655397 + Z * 0.036152,
+                                   X * 0.051713 - 0.121364 + Z * 1.011530)]
+        top = max(rgb) or 1
+        rgb = [(v / top) ** (1 / 2.2) for v in rgb]
+    elif num(b.get("ct")):                    # 153 cool white ... 500 candlelight
+        t = (max(153, min(500, b["ct"])) - 153) / 347
+        rgb = (1, 1 - 0.45 * t, 1 - 0.85 * t)
+    if rgb is None:
+        return None
+    out = tuple(round(v * 255) for v in rgb)
+    return (255, 255, 255) if out == (254, 254, 254) else out     # 254 three times means "rainbow" to the Hatch
+
+
 class Hatch:
     def __init__(self, data):
         self.data = data
-        try:
-            with open(f"{data}/hatch.json") as f:
-                self.mac = json.load(f)["mac"]
-        except (OSError, ValueError, KeyError):
-            self.mac = None
+        self.mac = self._load("hatch.json").get("mac")
+        self.muted = self._load("hatch-sound.json").get("track", 0)   # what was playing before "Hatch sound" went off
         self.radio = threading.Lock()   # one conversation at a time
+        self.desk = threading.Lock()    # guards want and busy
         self.state, self.at = None, 0
-        self.wanted, self.job = None, 0
-        self.plain_on = 0
+        self.want, self.busy, self.asked = {}, False, 0
+        self.plain_on = {}
         self.checking = False
         self.misses, self.reset_at = 0, 0
+
+    def _load(self, name):
+        try:
+            with open(f"{self.data}/{name}") as f:
+                d = json.load(f)
+                return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _mute(self, track):
+        self.muted = track
+        try:
+            tmp = f"{self.data}/.hatch-sound"
+            with open(tmp, "w") as f:
+                json.dump({"track": track}, f)
+            os.replace(tmp, f"{self.data}/hatch-sound.json")
+        except OSError as e:
+            log(e)
 
     def _tool(self, *a):
         try:
@@ -76,46 +117,100 @@ class Hatch:
             return True
         return False
 
-    def set(self, on=None, bright=None):
-        """Returns at once; the work happens behind the scenes, with retries. The latest request wins."""
-        # The first time Alexa turns it on she adds "and 100 percent" a second later, because she hasn't
-        # learned its brightness yet. At bedtime that's blinding, so keep the setting it had.
+    def _surprise(self, which, on, level):
+        """The first time Alexa turns something on she adds "and 100 percent" a second later, because she
+        hasn't learned its level yet. At bedtime that's blinding, or deafening, so keep the level it had."""
         now = time.time()
-        if on and bright == 254 and now - self.plain_on < 4:
+        if on and level == 254 and now - self.plain_on.get(which, 0) < 4:
             log("ignored the 100 percent Alexa adds to a plain on")
-            return
-        self.plain_on = now if on and bright is None else 0
-        self.job += 1
-        self.wanted = {"on": on if on is not None else True, "bright": bright, "at": time.time()}
-        threading.Thread(target=self._apply, args=(self.job, on, bright), daemon=True).start()
+            return True
+        self.plain_on[which] = now if on and level is None else 0
+        return False
 
-    def _apply(self, job, on, bright):
+    def set_light(self, on, bright=None, rgb=None):
+        if rgb is None and self._surprise("light", on, bright):
+            return
+        w = {"on": on}
+        if on:
+            if bright is not None:
+                w["bright"] = bright
+            if rgb is not None:
+                w["rgb"] = rgb
+            if self.muted and not self.now()["on"]:
+                w["track"] = self.muted         # turning the Hatch on always brings its sound back
+        self._ask(w)
+
+    def set_sound(self, on, volume=None):
+        if self._surprise("sound", on, volume):
+            return
+        s = self.now()
+        if on:
+            w = {"on": True, "track": s["track"] or self.muted or 3}      # 3 is pink noise
+            if volume is not None:
+                w["volume"] = volume
+            self._ask(w)
+        elif s["on"] and s["track"]:
+            self._mute(s["track"])
+            self._ask({"track": 0})             # the light stays as it is
+
+    def _ask(self, w):
+        """Returns at once; the work happens behind the scenes, with retries. Newer requests add to
+        or replace what's still waiting."""
+        with self.desk:
+            self.want.update(w)
+            self.asked = time.time()
+            if self.busy:
+                return
+            self.busy = True
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _send(self, w):
+        """Everything asked for, in an order that never flashes the old color or blares the old volume."""
+        say = []
+        if "bright" in w or "rgb" in w:
+            now = self._read()
+            if not now:
+                return False
+            say.append("SC%02X%02X%02X%02X" % (*w.get("rgb", now["rgb"]), w.get("bright", now["bright"])))
+        if "volume" in w:
+            say.append("SV%02X" % w["volume"])
+        if "track" in w:
+            say.append("SN%02X" % w["track"])
+        if "on" in w:
+            say.append("SI01" if w["on"] else "SI00")
+        return all(self._say(x) for x in say)
+
+    def _work(self):
         with self.radio:
             began, tries = time.time(), 0
-            while time.time() - began < 75:
-                if job != self.job:
-                    return                      # something newer was asked for
+            while True:
+                with self.desk:
+                    if not self.want or time.time() - self.asked > 75:
+                        if self.want:
+                            log("gave up after", tries, "tries:", self.want)
+                        self.want, self.busy = {}, False
+                        return
+                    w = dict(self.want)
                 tries += 1
-                ok = True
-                if bright is not None and on is not False:
-                    now = self._read()
-                    ok = bool(now) and self._say("SC%02X%02X%02X%02X" % (*now["rgb"], bright))
-                if ok and on is not None:
-                    ok = self._say("SI01" if on else "SI00")
+                ok, done = self._send(w), False
                 sent = time.time()
-                while ok and time.time() - sent < CONFIRM and job == self.job:
+                while ok and not done and time.time() - sent < CONFIRM:
                     time.sleep(0.6)             # the Hatch obeys at once but reports it a second or so later
                     s = self._read()
-                    if s and (on is None or s["on"] == on) and (bright is None or on is False or s["bright"] == bright):
-                        self.wanted = None
-                        self._result(True)
-                        log("on" if s["on"] else "off", "brightness", s["bright"], f"(try {tries}, {time.time() - began:.1f} s)")
-                        return
+                    done = bool(s) and all(s[k] == v for k, v in w.items())
+                if done:
+                    with self.desk:
+                        self.want = {k: v for k, v in self.want.items() if w.get(k) != v}
+                    self._result(True)
+                    if s["on"] and s["track"] and self.muted:
+                        self._mute(0)
+                    log("on" if s["on"] else "off", "color %02X%02X%02X" % s["rgb"], "brightness", s["bright"], "track", s["track"],
+                        "volume", s["volume"], f"(try {tries}, {time.time() - began:.1f} s)")
+                    began, tries = time.time(), 0
+                    continue
                 if tries % 3 == 0 and self._result(False):
                     time.sleep(12)
                 time.sleep(min(tries, 4))
-            self.wanted = None
-            log("gave up after", tries, "tries")
 
     def _check(self):
         try:
@@ -132,13 +227,9 @@ class Hatch:
 
     def now(self):
         """The last known state, with anything just asked for on top. Never waits on Bluetooth."""
-        if time.time() - self.at > FRESH and not self.checking and not self.wanted:
+        with self.desk:
+            want = dict(self.want)
+        if time.time() - self.at > FRESH and not self.checking and not want:
             self.checking = True
             threading.Thread(target=self._check, daemon=True).start()
-        s = dict(self.state or {"on": False, "bright": 128})
-        w = self.wanted
-        if w:
-            s["on"] = w["on"]
-            if w["bright"] is not None:
-                s["bright"] = w["bright"]
-        return s
+        return {"on": False, "bright": 8, "rgb": (255, 255, 255), "track": 0, "volume": 64, **(self.state or {}), **want}
