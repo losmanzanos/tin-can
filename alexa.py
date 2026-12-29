@@ -28,6 +28,8 @@ BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
 UDN = "2f402f80-da50-11e1-9b23-" + MAC
 ASKED = {"on": None, "at": 0}
 SEEN = set()
+LATEST = {}                               # light -> (when, what Alexa asked for)
+COLOR = {"rgb": None, "as": {}}           # the Hatch's color, and exactly how Alexa asked for it
 
 
 def log(*a):
@@ -54,9 +56,17 @@ def light(n):
             kind, model, product = "Extended color light", "LCT015", "Hue color lamp"
             hue, sat, _ = colorsys.rgb_to_hsv(*(v / 255 for v in h["rgb"]))
             state.update(hue=int(hue * 65535), sat=int(sat * 254), xy=[0.3127, 0.329], ct=366, effect="none", colormode="hs")
+            if COLOR["rgb"] == tuple(h["rgb"]):
+                state.update(COLOR["as"])
         else:
             on, level = on and h["track"] > 0, max(1, min(254, h["volume"]))
-    return {"state": {"on": on, "bri": level, **state}, "type": kind, "name": NAMES[n], "modelid": model,
+    state = {"on": on, "bri": level, **state}
+    # Alexa checks right after a command, and says the light is having issues unless it reads back exactly
+    # what she asked for (a rounded color isn't close enough)
+    when, asked = LATEST.get(n, (0, {}))
+    if time.time() - when < 8:
+        state.update({k: v for k, v in asked.items() if k in state})
+    return {"state": state, "type": kind, "name": NAMES[n], "modelid": model,
             "manufacturername": "Philips", "productname": product,
             "uniqueid": "00:17:88:01:00:a7:c3:%s-0b" % ("", "1e", "1f", "20", "21", "22")[int(n)], "swversion": "1.15.0_r18729"}
 
@@ -142,6 +152,11 @@ class Hue(BaseHTTPRequestHandler):
                 on = True                    # "set Zelda's Hatch to 30 percent" while it's off
             if on is not None:
                 log("Alexa asked for", NAMES[n], "on" if on else "off", bri or "", rgb or "", "from", self.client_address[0])
+                before = LATEST.get(n, (0, {}))
+                LATEST[n] = (time.time(), {**(before[1] if time.time() - before[0] < 8 and on else {}), **b, "on": on})
+                if rgb:
+                    how = {k: b[k] for k in ("hue", "sat", "xy", "ct") if k in b}
+                    COLOR.update({"rgb": rgb, "as": {**how, "colormode": "xy" if "xy" in b else "ct" if "ct" in b else "hs"}})
                 HATCH.set_light(on, bri, rgb) if n == "2" else HATCH.set_sound(on, bri)
             return self.reply([{"success": {f"/lights/{n}/state/{k}": v}} for k, v in b.items()])
         if on is None and isinstance(b.get("bri"), (int, float)):
