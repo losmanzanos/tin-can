@@ -23,6 +23,7 @@ MAC = "001788a7c31e"                      # made up, but fixed, so Alexa keeps t
 BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
 UDN = "2f402f80-da50-11e1-9b23-" + MAC
 ASKED = {"on": None, "at": 0}
+SEEN = set()
 
 
 def log(*a):
@@ -116,8 +117,12 @@ class Hue(BaseHTTPRequestHandler):
             log("Alexa turned her screen", "on" if on else "off", "from", self.client_address[0])
         self.reply([{"success": {f"/lights/1/state/{k}": v}} for k, v in b.items()])
 
-    def log_message(self, *a):
-        pass
+    def log_message(self, fmt, *a):
+        # Echoes re-check the light all day; only the first of each kind of request is worth keeping
+        what = (self.client_address[0], getattr(self, "requestline", ""))
+        if what not in SEEN and len(SEEN) < 300:
+            SEEN.add(what)
+            log("asked:", *what)
 
 
 def discovery():
