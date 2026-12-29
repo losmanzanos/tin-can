@@ -3,7 +3,7 @@
 
 An Echo looks for Philips Hue bridges on the home network. This answers as one, with a light
 named Zelda's screen, and when <data>/hatch.json says where the Hatch is, one named Zelda's
-Hatch (on, off, brightness, color) and one named Hatch sound, whose brightness is really the volume. Nothing leaves the house except what Alexa already sends. Newer
+Hatch (on, off, brightness, color) and a few names for its sound, whose brightness is really the volume. Nothing leaves the house except what Alexa already sends. Newer
 Echoes only talk to port 80, so the service gets permission for that one port and runs as the
 normal user (zelda-alexa.service). Standard library only."""
 import argparse
@@ -20,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bedtime
 import hatch
 
-NAMES = {"1": "Zelda's screen", "2": "Zelda's Hatch", "3": "Hatch sound"}
+NAMES = {"1": "Zelda's screen", "2": "Zelda's Hatch", "3": "Hatch sound",
+         "4": "Hatch volume", "5": "Zelda's Hatch volume"}     # 3, 4 and 5 are the same thing, for however it gets said
 USER = "zeldascreen"
 MAC = "001788a7c31e"                      # made up, but fixed, so Alexa keeps the same device
 BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
@@ -57,7 +58,7 @@ def light(n):
             on, level = on and h["track"] > 0, max(1, min(254, h["volume"]))
     return {"state": {"on": on, "bri": level, **state}, "type": kind, "name": NAMES[n], "modelid": model,
             "manufacturername": "Philips", "productname": product,
-            "uniqueid": "00:17:88:01:00:a7:c3:%s-0b" % ("", "1e", "1f", "20")[int(n)], "swversion": "1.15.0_r18729"}
+            "uniqueid": "00:17:88:01:00:a7:c3:%s-0b" % ("", "1e", "1f", "20", "21", "22")[int(n)], "swversion": "1.15.0_r18729"}
 
 
 def lights():
@@ -126,7 +127,7 @@ class Hue(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         b = self.body()
-        m = re.match(r"^/api/[^/]+/lights/([123])/state/?$", self.path)
+        m = re.match(r"^/api/[^/]+/lights/([1-5])/state/?$", self.path)
         if not m or (m[1] != "1" and not HATCH.mac):
             return self.reply({}, 404)
         n = m[1]
