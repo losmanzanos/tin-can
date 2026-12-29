@@ -22,3 +22,5 @@ frames/
 postcards/
 *.raw
 *.raw.gz
+hatch.json
+bluetooth-reset

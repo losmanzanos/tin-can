@@ -115,6 +115,27 @@ RestartSec=10
 WantedBy=multi-user.target
 UNIT
 
+# The Pi's Bluetooth can get stuck, and only root can restart it. When her Hatch stops answering,
+# hatch.py writes this file and Bluetooth (not Wi-Fi) gets restarted.
+cat > /etc/systemd/system/zelda-bluetooth-reset.service <<UNIT
+[Unit]
+Description=Restart Bluetooth when Zelda's Hatch stops answering
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'systemctl restart bluetooth; sleep 3; hciconfig hci0 down; sleep 2; hciconfig hci0 up'
+UNIT
+cat > /etc/systemd/system/zelda-bluetooth-reset.path <<UNIT
+[Unit]
+Description=Watch for a request to restart Bluetooth
+
+[Path]
+PathModified=$DATA/bluetooth-reset
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 # No login prompt on the screen, no cursor, no boot text, no auto-blanking.
 systemctl disable getty@tty1.service 2>/dev/null || true
 systemctl mask getty@tty1.service
@@ -128,6 +149,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable zelda-phone.service zelda-phone-web.service zelda-alexa.service
+systemctl enable --now zelda-bluetooth-reset.path
 systemctl restart zelda-phone-web.service zelda-phone.service zelda-alexa.service
 
 # Optional: Tailscale, to reach the admin page and Zelda's view from anywhere

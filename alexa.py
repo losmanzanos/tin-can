@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Lets Alexa turn Zelda's big screen off and on: "Alexa, turn off Zelda's screen."
+"""Lets Alexa turn Zelda's big screen and her Hatch night light off and on.
 
-An Echo looks for Philips Hue bridges on the home network. This answers as one, with a single
-light named Zelda's screen. Nothing leaves the house except what Alexa already sends. Newer
+An Echo looks for Philips Hue bridges on the home network. This answers as one, with a light
+named Zelda's screen, and one named Zelda's Hatch when <data>/hatch.json says where the Hatch is. Nothing leaves the house except what Alexa already sends. Newer
 Echoes only talk to port 80, so the service gets permission for that one port and runs as the
 normal user (zelda-alexa.service). Standard library only."""
 import argparse
@@ -16,8 +16,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import bedtime
+import hatch
 
-NAME = "Zelda's screen"
+NAMES = {"1": "Zelda's screen", "2": "Zelda's Hatch"}
 USER = "zeldascreen"
 MAC = "001788a7c31e"                      # made up, but fixed, so Alexa keeps the same device
 BRIDGE = (MAC[:6] + "fffe" + MAC[6:]).upper()
@@ -37,11 +38,21 @@ def lit():
     return bedtime.is_lit(A.data)
 
 
-def light():
-    on = lit()
-    return {"state": {"on": on, "bri": 254 if on else 0, "alert": "none", "mode": "homeautomation", "reachable": True},
-            "type": "Dimmable light", "name": NAME, "modelid": "LWB010", "manufacturername": "Philips",
-            "productname": "Hue white lamp", "uniqueid": "00:17:88:01:00:a7:c3:1e-0b", "swversion": "1.15.0_r18729"}
+def light(n):
+    if n == "1":
+        on = lit()
+        bri = 254 if on else 0
+    else:
+        h = HATCH.now()
+        on, bri = h["on"], max(1, min(254, h["bright"]))
+    return {"state": {"on": on, "bri": bri, "alert": "none", "mode": "homeautomation", "reachable": True},
+            "type": "Dimmable light", "name": NAMES[n], "modelid": "LWB010", "manufacturername": "Philips",
+            "productname": "Hue white lamp", "uniqueid": "00:17:88:01:00:a7:c3:1%s-0b" % "?ef"[int(n)],
+            "swversion": "1.15.0_r18729"}
+
+
+def lights():
+    return {n: light(n) for n in NAMES if n == "1" or HATCH.mac}
 
 
 def config():
@@ -90,11 +101,11 @@ class Hue(BaseHTTPRequestHandler):
         if parts[1:] == ["config"] or rest == ["config"]:
             return self.reply(config())
         if not rest:
-            return self.reply({"lights": {"1": light()}, "groups": {}, "config": config()})
+            return self.reply({"lights": lights(), "groups": {}, "config": config()})
         if rest == ["lights"]:
-            return self.reply({"1": light()})
-        if rest == ["lights", "1"]:
-            return self.reply(light())
+            return self.reply(lights())
+        if len(rest) == 2 and rest[0] == "lights" and rest[1] in lights():
+            return self.reply(light(rest[1]))
         return self.reply({})
 
     def do_POST(self):
@@ -106,9 +117,22 @@ class Hue(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         b = self.body()
-        if not re.match(r"^/api/[^/]+/lights/1/state/?$", self.path):
+        m = re.match(r"^/api/[^/]+/lights/([12])/state/?$", self.path)
+        if not m or (m[1] == "2" and not HATCH.mac):
             return self.reply({}, 404)
+        n = m[1]
         on = b.get("on") if isinstance(b.get("on"), bool) else None
+        if n == "2":
+            bri = b.get("bri")
+            bri = max(0, min(254, int(bri))) if isinstance(bri, (int, float)) and not isinstance(bri, bool) else None
+            if bri == 0:
+                on, bri = False, None
+            elif bri and on is None:
+                on = True                    # "set Zelda's Hatch to 30 percent" while it's off
+            if on is not None:
+                log("Alexa asked for the Hatch", "on" if on else "off", bri or "", "from", self.client_address[0])
+                HATCH.set(on, bri)
+            return self.reply([{"success": {f"/lights/2/state/{k}": v}} for k, v in b.items()])
         if on is None and isinstance(b.get("bri"), (int, float)):
             on = b["bri"] > 0
         if on is not None:
@@ -177,7 +201,8 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=80)
     ap.add_argument("--ip")
     A = ap.parse_args()
+    HATCH = hatch.Hatch(A.data)
     A.ip = A.ip or my_ip()
     threading.Thread(target=discovery, daemon=True).start()
-    log(f"answering Alexa as \"{NAME}\" on {A.ip}:{A.port}")
+    log("answering Alexa as", ", ".join(NAMES[n] for n in lights()), f"on {A.ip}:{A.port}")
     ThreadingHTTPServer(("", A.port), Hue).serve_forever()
