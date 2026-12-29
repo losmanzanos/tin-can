@@ -10,6 +10,7 @@ import threading
 import time
 
 WRITE, STATE = "0x0012", "0x0018"      # the Hatch's command and current-state handles
+CONFIRM = 5                            # seconds to wait for it to report a change before sending again
 FRESH = 45                             # seconds before a remembered state is worth asking about again
 
 
@@ -35,6 +36,7 @@ class Hatch:
         self.radio = threading.Lock()   # one conversation at a time
         self.state, self.at = None, 0
         self.wanted, self.job = None, 0
+        self.plain_on = 0
         self.checking = False
         self.misses, self.reset_at = 0, 0
 
@@ -76,6 +78,13 @@ class Hatch:
 
     def set(self, on=None, bright=None):
         """Returns at once; the work happens behind the scenes, with retries. The latest request wins."""
+        # The first time Alexa turns it on she adds "and 100 percent" a second later, because she hasn't
+        # learned its brightness yet. At bedtime that's blinding, so keep the setting it had.
+        now = time.time()
+        if on and bright == 254 and now - self.plain_on < 4:
+            log("ignored the 100 percent Alexa adds to a plain on")
+            return
+        self.plain_on = now if on and bright is None else 0
         self.job += 1
         self.wanted = {"on": on if on is not None else True, "bright": bright, "at": time.time()}
         threading.Thread(target=self._apply, args=(self.job, on, bright), daemon=True).start()
@@ -93,8 +102,9 @@ class Hatch:
                     ok = bool(now) and self._say("SC%02X%02X%02X%02X" % (*now["rgb"], bright))
                 if ok and on is not None:
                     ok = self._say("SI01" if on else "SI00")
-                if ok:
-                    time.sleep(0.3)
+                sent = time.time()
+                while ok and time.time() - sent < CONFIRM and job == self.job:
+                    time.sleep(0.6)             # the Hatch obeys at once but reports it a second or so later
                     s = self._read()
                     if s and (on is None or s["on"] == on) and (bright is None or on is False or s["bright"] == bright):
                         self.wanted = None
